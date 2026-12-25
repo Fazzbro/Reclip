@@ -27,15 +27,25 @@ jobs:
           cd android
           ./gradlew assembleRelease --no-daemon
 
-      - name: Upload APK to GitHub Release v1.3.4
+      - name: Upload APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          VERSION=$(grep -oE 'versionName\s*=\s*"[^"]+"' android/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)"/\1/')
+          TAG="v${VERSION}"
+          APK_NAME="ReClip-${TAG}.apk"
           APK_PATH=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
           if [ -f "$APK_PATH" ]; then
-            echo "Found APK at $APK_PATH"
-            cp "$APK_PATH" ReClip_v1.0.8_Android.apk
-            gh release upload v1.3.4 ReClip_v1.0.8_Android.apk --clobber
+            echo "Found APK at $APK_PATH for release $TAG"
+            cp "$APK_PATH" "$APK_NAME"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" "$APK_NAME" --clobber
+            else
+              gh release create "$TAG" "$APK_NAME" \
+                --target "${{ github.sha }}" \
+                --title "ReClip ${TAG} - Android Edition" \
+                --generate-notes
+            fi
           else
             echo "Error: Release APK not found!" && exit 1
           fi
