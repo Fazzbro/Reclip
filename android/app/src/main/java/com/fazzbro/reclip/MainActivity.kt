@@ -511,7 +511,10 @@ class MainActivity : ComponentActivity() {
                 // 3. Check for any stream file candidates in dlDir or cacheDir
                 val dlDir = FileUtils.getReclipDownloadDir(this@MainActivity)
                 val streamCandidate = dlDir.listFiles { _, name ->
-                    name.startsWith(jobId) && name.endsWith(".mp4") && !name.endsWith(".part") && !name.endsWith(".temp")
+                    name.startsWith(jobId) &&
+                        !name.endsWith(".part") &&
+                        !name.endsWith(".faststart.mp4.temp") &&
+                        (name.endsWith(".mp4") || name.endsWith(".mp4.temp"))
                 }?.firstOrNull() ?: File(cacheDir, "stream_${jobId}.mp4")
 
                 if (streamCandidate.exists() && streamCandidate.length() >= 250 * 1024) {

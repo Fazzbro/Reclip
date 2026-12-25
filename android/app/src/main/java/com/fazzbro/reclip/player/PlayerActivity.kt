@@ -553,6 +553,9 @@ class PlayerActivity : ComponentActivity() {
             repository?.downloadEvents?.collectLatest { item ->
                 if (item.id == jobId) {
                     if (item.status == DownloadStatus.COMPLETED) {
+                        if (item.filePath.isNotBlank()) {
+                            filePath = item.filePath
+                        }
                         updateStatusText("Download Completed (${item.filesizeFormatted})")
                     } else if (item.status == DownloadStatus.DOWNLOADING) {
                         val speedText = if (item.speed.isNotBlank()) " • ${item.speed}" else ""

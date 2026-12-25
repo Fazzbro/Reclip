@@ -65,7 +65,11 @@ class GrowingFileDataSource(
         if (bytesToRead <= 0) return C.RESULT_END_OF_INPUT
 
         while (true) {
-            val curLen = file?.length() ?: 0L
+            val curLen = try {
+                raf.length()
+            } catch (_: Exception) {
+                file?.length() ?: 0L
+            }
             val curPos = raf.filePointer
             val available = curLen - curPos
 
@@ -93,8 +97,13 @@ class GrowingFileDataSource(
                 }
                 continue
             } else {
-                // Download is finished: read any remaining final bytes
-                val finalAvailable = (file?.length() ?: 0L) - raf.filePointer
+                // Download is finished: read any remaining final bytes from the open fd
+                val finalLen = try {
+                    raf.length()
+                } catch (_: Exception) {
+                    file?.length() ?: 0L
+                }
+                val finalAvailable = finalLen - raf.filePointer
                 if (finalAvailable > 0) {
                     val toRead = minOf(bytesToRead.toLong(), finalAvailable).toInt()
                     val read = raf.read(buffer, offset, toRead)

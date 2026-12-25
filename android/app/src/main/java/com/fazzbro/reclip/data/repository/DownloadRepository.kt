@@ -828,7 +828,7 @@ class DownloadRepository(private val context: Context) {
             val finalSize = finalFile.length()
 
             // Trigger MediaScanner so Gallery and Players see it immediately
-            FileUtils.scanMediaFile(context, finalFile)
+            FileUtils.scanMediaFile(context, finalFile, FileUtils.getMimeType(finalFile.name))
 
             val completedItem = item.copy(
                 status = DownloadStatus.COMPLETED,
@@ -1012,7 +1012,8 @@ class DownloadRepository(private val context: Context) {
             return@withContext null
         }
 
-        val targetStreamFile = File(dlDir, "${jobId}___${cleanTitle}.mp4")
+        // Use a .temp extension while streaming so Android MediaStore/Gallery never indexes a partial file
+        val targetStreamFile = File(dlDir, "${jobId}___${cleanTitle}.mp4.temp")
         if (targetStreamFile.exists()) targetStreamFile.delete()
 
         item = item.copy(filePath = targetStreamFile.absolutePath)
@@ -1042,7 +1043,7 @@ class DownloadRepository(private val context: Context) {
         ffCmd.add("-i")
         ffCmd.add(videoUrl)
 
-        // Audio input: simultaneous multiplexing into fragmented MP4 container
+        // Audio input: simultaneous multiplexing into fragmented MP4 container for live playback
         if (!audioUrl.isNullOrBlank() && audioUrl != videoUrl) {
             ffCmd.add("-tls_verify")
             ffCmd.add("0")
@@ -1072,22 +1073,28 @@ class DownloadRepository(private val context: Context) {
         }
 
         ffCmd.add("-movflags")
-        ffCmd.add("frag_keyframe+empty_moov+default_base_moof+dash")
+        ffCmd.add("frag_keyframe+empty_moov+default_base_moof")
+        ffCmd.add("-f")
+        ffCmd.add("mp4")
         ffCmd.add("-progress")
         ffCmd.add("pipe:1")
         ffCmd.add(targetStreamFile.absolutePath)
 
-        val pb = ProcessBuilder(ffCmd)
-        val env = pb.environment()
-        env["LD_LIBRARY_PATH"] = "${pythonLibDir.absolutePath}:${ffmpegLibDir.absolutePath}:${quickjsLibDir.absolutePath}:$nativeLibDir"
-        env["PYTHONHOME"] = File(packagesDir, "python/usr").absolutePath
-        env["TMPDIR"] = context.cacheDir.absolutePath
-        val certFile = File(packagesDir, "python/usr/etc/tls/cert.pem")
-        if (certFile.exists()) {
-            env["SSL_CERT_FILE"] = certFile.absolutePath
+        fun configureFfmpegEnv(processBuilder: ProcessBuilder) {
+            val env = processBuilder.environment()
+            env["LD_LIBRARY_PATH"] = "${pythonLibDir.absolutePath}:${ffmpegLibDir.absolutePath}:${quickjsLibDir.absolutePath}:$nativeLibDir"
+            env["PYTHONHOME"] = File(packagesDir, "python/usr").absolutePath
+            env["TMPDIR"] = context.cacheDir.absolutePath
+            val certFile = File(packagesDir, "python/usr/etc/tls/cert.pem")
+            if (certFile.exists()) {
+                env["SSL_CERT_FILE"] = certFile.absolutePath
+            }
+            env["HOME"] = context.filesDir.absolutePath
+            processBuilder.redirectErrorStream(true)
         }
-        env["HOME"] = context.filesDir.absolutePath
-        pb.redirectErrorStream(true)
+
+        val pb = ProcessBuilder(ffCmd)
+        configureFfmpegEnv(pb)
 
         val proc: Process
         try {
@@ -1184,31 +1191,114 @@ class DownloadRepository(private val context: Context) {
         }
 
         if (exitCode == 0 && targetStreamFile.exists() && targetStreamFile.length() > 250 * 1024) {
-            var targetFileName = "$title.mp4"
+            // Keep status as DOWNLOADING during finalization so an active in-app player stays open
+            item = item.copy(
+                progress = 99f,
+                progressString = "Finalizing video...",
+                speed = "",
+                eta = ""
+            )
+            updateActiveDownload(item)
+            _downloadEvents.tryEmit(item)
+            onProgressUpdate?.invoke(item)
+
+            // Remux fragmented MP4 (empty_moov) to a standard progressive MP4 (+faststart)
+            // so Android Gallery/MediaStore reads the full duration and all frames instead of only the first fragment.
+            val remuxTmpFile = File(dlDir, "${jobId}___${cleanTitle}.faststart.mp4.temp")
+            if (remuxTmpFile.exists()) remuxTmpFile.delete()
+
+            var sourceToFinalize = targetStreamFile
+            var usedRemuxedFile = false
+            try {
+                val remuxCmd = listOf(
+                    ffmpegBin.absolutePath,
+                    "-y",
+                    "-loglevel", "error",
+                    "-i", targetStreamFile.absolutePath,
+                    "-map", "0:v?",
+                    "-map", "0:a?",
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    "-f", "mp4",
+                    remuxTmpFile.absolutePath
+                )
+                val remuxPb = ProcessBuilder(remuxCmd)
+                configureFfmpegEnv(remuxPb)
+                val remuxProc = remuxPb.start()
+                activeStreamableProcesses[jobId] = remuxProc
+                val remuxLog = try {
+                    remuxProc.inputStream.bufferedReader().readText()
+                } catch (_: Exception) {
+                    ""
+                }
+                val remuxExit = remuxProc.waitFor()
+                activeStreamableProcesses.remove(jobId)
+
+                if (cancelledJobs.contains(jobId)) {
+                    targetStreamFile.delete()
+                    remuxTmpFile.delete()
+                    removeActiveDownload(jobId)
+                    throw Exception("Download cancelled")
+                }
+
+                val minValidSize = (targetStreamFile.length() * 0.80).toLong().coerceAtLeast(1024L)
+                if (remuxExit == 0 && remuxTmpFile.exists() && remuxTmpFile.length() >= minValidSize) {
+                    sourceToFinalize = remuxTmpFile
+                    usedRemuxedFile = true
+                } else {
+                    Log.w(
+                        "DownloadRepository",
+                        "Faststart remux failed (code=$remuxExit, src=${targetStreamFile.length()}, out=${remuxTmpFile.length()}). Log:\n$remuxLog"
+                    )
+                    remuxTmpFile.delete()
+                }
+            } catch (e: Exception) {
+                activeStreamableProcesses.remove(jobId)
+                if (cancelledJobs.contains(jobId)) {
+                    targetStreamFile.delete()
+                    remuxTmpFile.delete()
+                    throw e
+                }
+                Log.w("DownloadRepository", "Faststart remux exception: ${e.message}")
+                remuxTmpFile.delete()
+            }
+
+            if (pausedJobs.contains(jobId)) {
+                val paused = item.copy(status = DownloadStatus.PAUSED, progressString = "Paused", speed = "", eta = "")
+                updateActiveDownload(paused)
+                _downloadEvents.tryEmit(paused)
+                return@withContext paused
+            }
+
+            var targetFileName = "$cleanTitle.mp4"
             var finalFile = File(dlDir, targetFileName)
             var counter = 1
             while (finalFile.exists()) {
-                targetFileName = "$title ($counter).mp4"
+                targetFileName = "$cleanTitle ($counter).mp4"
                 finalFile = File(dlDir, targetFileName)
                 counter++
             }
 
-            val renamed = targetStreamFile.renameTo(finalFile)
+            val renamed = sourceToFinalize.renameTo(finalFile)
             if (!renamed || !finalFile.exists()) {
                 try {
-                    targetStreamFile.inputStream().use { input ->
+                    sourceToFinalize.inputStream().use { input ->
                         finalFile.outputStream().use { output ->
                             input.copyTo(output)
                         }
                     }
-                    targetStreamFile.delete()
+                    sourceToFinalize.delete()
                 } catch (e: Exception) {
-                    finalFile = targetStreamFile
+                    finalFile = sourceToFinalize
                 }
             }
 
+            if (usedRemuxedFile && targetStreamFile.exists() && targetStreamFile.absolutePath != finalFile.absolutePath) {
+                targetStreamFile.delete()
+            }
+
             val finalSize = finalFile.length()
-            FileUtils.scanMediaFile(context, finalFile)
+            FileUtils.scanMediaFile(context, finalFile, FileUtils.getMimeType(finalFile.name))
 
             val completedItem = item.copy(
                 status = DownloadStatus.COMPLETED,
